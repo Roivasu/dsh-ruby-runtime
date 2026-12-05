@@ -69,4 +69,5 @@ RUBY 卡把「周期分析」写在卡里：`presets[0].tasks[]` 里每个任务
 
 ## 许可
 
-MIT
+PolyForm Noncommercial 1.0.0 —— 非商用随便改、随便 fork；商用就别了。
+全文见 LICENSE。
