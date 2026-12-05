@@ -1,0 +1,10 @@
+node_modules/
+*.log
+*.bak-*
+.tavern-entry.mjs
+.tavern-entry.identity.mjs
+.tavern-status.json
+.tavern-restart.json
+_ruby-log.jsonl
+.DS_Store
+Thumbs.db
