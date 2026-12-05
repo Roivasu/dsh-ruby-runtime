@@ -184,6 +184,8 @@ export function normalizeConfig(analyzer) {
   unsupported.task = [...new Set(rawTasks.flatMap((t) => pickUnsupported(t, SUPPORTED.task)))]
   unsupported.startup = startupTask ? pickUnsupported(preset.startupTask, SUPPORTED.startup) : []
   if (preset.director && Object.keys(preset.director).length) unsupported.preset.push('director')
+  // 去重：director 可能已被 pickUnsupported 收录过一次（机器可读字段不应重复）
+  unsupported.preset = [...new Set(unsupported.preset)]
 
   // 位置重复检查（同位置多任务在 RUBY 是合法的，但值得提示）
   const posMap = new Map()

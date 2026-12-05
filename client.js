@@ -1,8 +1,12 @@
-// DSH-RUBY 兼容执行器 — 浏览器侧（v2：真 UI）
+// DSH-RUBY 兼容执行器 — 浏览器侧（v0.2.2：面板重构）
 //
-// 侧栏「ROI · RUBY 诊断」：KPI 卡片 / 状态徽章 / 任务表 / 排期高亮。
+// 面板「RUBY 周期分析」：
+//   首屏 = KPI（周期长度 / 启用任务 / 当前 turn / 周期位置 / 本轮该触发）
+//        + 任务列表（每条任务一张卡，「跑这条分析」是主操作）
+//        + 最近一次运行结果
+//   诊断类操作（后台探针 / 重新读取 / 按当前位置补跑 / 原始 config / 日志路径）全部折叠在底部。
+//
 // 只读：不含剧情正文（只显示字段）。
-//
 // ⚠️ 本文件由浏览器直接加载，改完**刷新页面**即生效（不用重启 DSH、不用停用启用）。
 
 window.__ModuleLoader__.load({
@@ -57,16 +61,31 @@ window.__ModuleLoader__.load({
         h('div', { style: { ...F, fontSize: 10.5, opacity: .65, marginTop: 2 } }, label),
         hint ? h('div', { style: { ...F, fontSize: 10, opacity: .5 } }, hint) : null)
 
-    const Btn = ({ label, onClick, busy }) =>
+    const Btn = ({ label, onClick, busy, primary, disabled, title }) =>
       h('button', {
         onClick,
-        disabled: Boolean(busy),
+        disabled: Boolean(busy || disabled),
+        title: title || undefined,
         style: {
-          ...F, fontSize: 11, cursor: busy ? 'default' : 'pointer', opacity: busy ? .5 : 1,
-          padding: '3px 9px', borderRadius: 6, border: '1px solid ' + C.line,
-          background: 'transparent', color: 'inherit',
+          ...F, fontSize: 11,
+          cursor: (busy || disabled) ? 'default' : 'pointer',
+          opacity: (busy || disabled) ? .45 : 1,
+          padding: primary ? '4px 12px' : '3px 9px', borderRadius: 6,
+          border: '1px solid ' + (primary ? C.info + '88' : C.line),
+          background: primary ? C.info + '1e' : 'transparent',
+          color: primary ? C.info : 'inherit',
+          fontWeight: primary ? 700 : 400,
+          whiteSpace: 'nowrap',
         },
       }, label)
+
+    // 结果字段行（左标签 / 右值）
+    const Field = ({ k, v, color }) =>
+      h('div', { style: { display: 'flex', gap: 8, ...F, fontSize: 11, padding: '1px 0' } },
+        h('span', { style: { opacity: .55, width: 76, flexShrink: 0 } }, k),
+        h('span', {
+          style: { ...MONO, color: color || 'inherit', wordBreak: 'break-all', minWidth: 0 },
+        }, (v === '' || v === null || v === undefined) ? '—' : String(v)))
 
     function useHostCall(ui, cmd, args) {
       const [state, setState] = React.useState({ busy: true, error: '', data: null })
@@ -84,11 +103,18 @@ window.__ModuleLoader__.load({
 
     function RubyPanel({ gameId }) {
       const ui = React.useContext(UiContext)
+
+      // ── 数据源（hook 顺序固定，不可条件化）──────────────────────────
       const [cfg, reloadCfg] = useHostCall(ui, 'config', { gameId })
       const [prev, reloadPrev] = useHostCall(ui, 'preview', { gameId, upto: 48 })
       const [st, reloadSt] = useHostCall(ui, 'state', { gameId })
+      const taskList = useHostCall(ui, 'list-tasks', { gameId })
+
       const [snap, setSnap] = React.useState(null)
       const [live, setLive] = React.useState(null)
+      const [diagOpen, setDiagOpen] = React.useState(false)
+      const [showRaw, setShowRaw] = React.useState(false)
+      const [info, setInfo] = React.useState(null)
 
       React.useEffect(() => {
         if (!gameId || typeof ui.watchState !== 'function') return undefined
@@ -102,8 +128,18 @@ window.__ModuleLoader__.load({
         try { un = ui.watchTurnState(gameId, (s) => setLive(s)) } catch { setLive(null) }
         return () => { try { if (typeof un === 'function') un() } catch { /* ignore */ } }
       }, [ui, gameId])
+      // 插件自检（版本 / 日志路径 / 宿主缺失接口）—— 失败不影响面板
+      React.useEffect(() => {
+        if (!ui || typeof ui.callHost !== 'function') return undefined
+        let alive = true
+        Promise.resolve()
+          .then(() => ui.callHost(ID + 'ping', {}))
+          .then((r) => { if (alive) setInfo(r) })
+          .catch(() => { /* ping 失败按不可用处理 */ })
+        return () => { alive = false }
+      }, [ui])
 
-      const busy = cfg.busy || prev.busy || st.busy
+      const busy = cfg.busy || prev.busy || st.busy || taskList.busy
       const c = cfg.data || null
       const turn = st.data && Number.isInteger(st.data.turn) ? st.data.turn : null
       const cyc = c && c.cycleLength ? c.cycleLength : 0
@@ -112,7 +148,43 @@ window.__ModuleLoader__.load({
       const thisRow = turn !== null ? rows.find((r) => r.turn === turn) : null
       const nextRow = turn !== null ? rows.find((r) => r.turn > turn && r.hits && r.hits.length) : null
 
-      // 探针：手动触发，验证后台模型通道
+      const listed = (taskList.data && taskList.data.tasks) || []
+
+      // 任务列表的主来源是 config（一定拿得到：name/positions/promptKey/outputVar/enabled）；
+      // list-tasks 只作为补充（outputKey / hasOutput 这类运行态字段），拿不到也不影响列表。
+      const byName = new Map(listed.map((t) => [t.name, t]))
+      const taskItems = []
+      if (c && c.ok) {
+        const push = (t, kind) => {
+          if (!t || !t.name) return
+          const lt = byName.get(t.name) || {}
+          taskItems.push({
+            name: t.name,
+            kind,
+            enabled: t.enabled !== false,
+            positions: t.positions || [],
+            promptKey: t.promptKey || lt.promptKey || '',
+            outputVar: t.outputVar || lt.outputVar || '',
+            outputKey: lt.outputKey || '',
+            constant: lt.constant === true,
+            selective: lt.selective === true,
+            hasOutput: lt.hasOutput === true,
+          })
+        }
+        push(c.startup, 'startup')
+        for (const t of c.tasks || []) push(t, 'task')
+      }
+      const enabledCount = taskItems.filter((t) => t.enabled).length
+
+      // 任务名 → promptKey（list-tasks 不含 promptKey，从 config 补）
+      const pkMap = new Map()
+      if (c) {
+        for (const t of [c.startup, ...(c.tasks || [])]) {
+          if (t && t.name) pkMap.set(t.name, t.promptKey)
+        }
+      }
+
+      // ── 诊断类动作（全部只在折叠区出现）──────────────────────────────
       const [pb, setPb] = React.useState(null)
       const [pbBusy, setPbBusy] = React.useState(false)
       const doProbe = () => {
@@ -124,7 +196,7 @@ window.__ModuleLoader__.load({
           .then(() => setPbBusy(false))
       }
 
-      // 手动跑一次：真实发起后台 API 请求
+      // 按当前位置补跑（原「手动跑一次」）：语义 = 把当前周期位置上的**全部**任务跑一遍
       const [rn, setRn] = React.useState(null)
       const [rnBusy, setRnBusy] = React.useState(false)
       const doRun = () => {
@@ -136,32 +208,47 @@ window.__ModuleLoader__.load({
           .then(() => setRnBusy(false))
       }
 
-      // ── A 方案：按名运行指定任务（替代卡内「分析」按钮，DSH 无斜杠命令）──
-      // 任务运行结果 / 产出读取结果
+      // ── 任务级运行 ────────────────────────────────────────────────────
       const [rt, setRt] = React.useState(null)
       const [rk, setRk] = React.useState(null)
 
-      const body = []
-
-      // ---- A 方案：任务卡片列表（点一下就分析）+ 结果渲染 ----
-      const taskList = useHostCall(ui, 'list-tasks', { gameId })
-      const tasks = (taskList.data && taskList.data.tasks) || []
-
-      // 单个任务：点「分析」
-      const runTask = (spec) => {
-        setRt({ busy: true, spec, tasks: [] })
+      const runTask = (spec, ident) => {
+        const t0 = Date.now()
+        setRt({ busy: true, spec, ident, tasks: [], previewText: '' })
         Promise.resolve()
           .then(() => ui.callHost(ID + 'run-task', { gameId, spec }))
-          .then((r) => setRt({ busy: false, spec, ...r }))
-          .catch((e) => setRt({ busy: false, spec, error: String((e && e.message) || e), tasks: [] }))
+          .then((r) => {
+            setRt({ busy: false, spec, ident, elapsed: Date.now() - t0, ...r })
+            const first = (r && r.tasks && r.tasks[0]) || null
+            // outputKey 在部分卡里是空的，退回 outputVar（readByKey 两把钥匙都认）
+            const outKey = first && (first.outputKey || first.outputVar)
+            if (first && first.ok && outKey) {
+              Promise.resolve()
+                .then(() => ui.callHost(ID + 'read-key', { gameId, key: outKey }))
+                .then((rr) => setRt((cur) => (
+                  cur && cur.ident === ident
+                    ? { ...cur, previewText: goodText(rr && rr.content) }
+                    : cur)))
+                .catch(() => { /* 预览失败不影响结果 */ })
+            }
+          })
+          .catch((e) => setRt({
+            busy: false, spec, ident, elapsed: Date.now() - t0,
+            error: String((e && e.message) || e), tasks: [], previewText: '',
+          }))
       }
 
-      // 读产出
+      // 宿主旧格式可能把文本读成字面量 "[object Object]"（v0.2.2 已在宿主侧兜底，这里再防一层）
+      const goodText = (s) => (typeof s === 'string' && s.trim() && s !== '[object Object]') ? s : ''
+
       const readKey = (key) => {
         setRk({ busy: true, key, content: '' })
         Promise.resolve()
           .then(() => ui.callHost(ID + 'read-key', { gameId, key }))
-          .then((r) => setRk({ busy: false, key, ...r }))
+          .then((r) => {
+            const content = goodText(r && r.content)
+            setRk({ busy: false, key, ...r, content, unusable: !content && !(r && r.error) })
+          })
           .catch((e) => setRk({ busy: false, key, error: String((e && e.message) || e), content: '' }))
       }
 
@@ -172,9 +259,12 @@ window.__ModuleLoader__.load({
         },
       }, text)
 
+      // ── 任务卡片（首屏主操作区）──────────────────────────────────────
       const TaskCard = ({ t }) => {
-        const isRunning = rt && rt.busy && rt.spec === t.name
-        const mine = rt && !rt.busy && rt.spec === t.name
+        const ident = t.outputKey || t.name
+        const readTarget = t.outputVar || t.outputKey || t.name
+        const isRunning = rt && rt.busy && rt.ident === ident
+        const mine = rt && !rt.busy && rt.ident === ident
         const res = mine && rt.tasks && rt.tasks[0]
         const okclr = res ? (res.ok ? C.pass : C.fail) : null
         return h('div', {
@@ -182,45 +272,147 @@ window.__ModuleLoader__.load({
             display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px', marginBottom: 4,
             borderRadius: 6, border: '1px solid ' + (okclr ? okclr + '66' : C.line),
             background: okclr ? okclr + '10' : 'transparent',
+            opacity: t.enabled ? 1 : .5,
           },
         },
           h('div', { style: { flex: 1, minWidth: 0 } },
             h('div', { style: { ...F, fontWeight: 600, display: 'flex', alignItems: 'center', flexWrap: 'wrap' } },
               t.name,
+              t.kind === 'startup' ? h(Chip, { text: '开局', color: C.info }) : null,
               t.constant ? h(Chip, { text: '常驻', color: C.info }) : null,
               t.selective ? h(Chip, { text: '红灯', color: C.warn }) : null,
               !t.enabled ? h(Chip, { text: '已停用', color: C.todo }) : null,
               t.hasOutput ? h(Chip, { text: '有产出', color: C.pass }) : null),
             h('div', { style: { ...F, fontSize: 9.5, opacity: .6 } },
               '位置 ' + (t.positions && t.positions.length ? t.positions.join('/') : '—') +
-              (t.outputKey ? ('  ·  ' + t.outputKey) : '')),
+              (t.outputVar ? ('  ·  ' + t.outputVar) : '')),
             res ? h('div', { style: { ...F, fontSize: 9.5, marginTop: 2, color: okclr } },
               (res.ok ? '✅ ' : '⚠️ ') + (res.chars ? res.chars + ' 字' : '') + (res.reason ? ' ' + res.reason : '')) : null),
-          h('div', { style: { display: 'flex', gap: 4 } },
+          h('div', { style: { display: 'flex', gap: 4, flexShrink: 0 } },
             h(Btn, {
-              label: isRunning ? '分析中…' : '分析',
-              onClick: () => runTask(t.name),
+              label: isRunning ? '分析中…' : '跑这条分析',
+              primary: true,
+              onClick: () => runTask(t.name, ident),
               busy: isRunning,
+              disabled: !t.enabled,
+              title: t.enabled ? ('只跑「' + t.name + '」这一条') : '任务已停用',
             }),
-            h(Btn, {
-              label: '看',
-              onClick: () => readKey(t.outputKey || t.name),
-              busy: rk && rk.busy && rk.key === (t.outputKey || t.name),
-            })))
+            (t.outputVar || t.outputKey) ? h(Btn, {
+              label: '看产出',
+              onClick: () => readKey(readTarget),
+              busy: rk && rk.busy && rk.key === readTarget,
+            }) : null))
       }
 
-      body.push(h(Section, {
-        title: '🎯 任务列表',
-        right: h('span', { style: { ...F, fontSize: 10, opacity: .6 } },
-          taskList.data ? ((taskList.data.count || tasks.length) + ' 个任务 · 周期 ' + (taskList.data.cycleLength || '?')) : ''),
-      },
-        taskList.data && taskList.data.error
-          ? h('div', { style: { ...F, color: C.fail } }, '❌ ' + taskList.data.error)
-          : tasks.map((t, i) => h(TaskCard, { key: i, t }))))
+      const body = []
 
-      // 结果卡片
+      // ── 头部：只有标题（诊断按钮一律不进头部）─────────────────────────
+      body.push(h('div', { style: { marginBottom: 10 } },
+        h('div', { style: { ...F, fontWeight: 700, fontSize: 13 } }, 'RUBY 周期分析'),
+        h('div', { style: { ...F, fontSize: 10, opacity: .55 } },
+          (gameId || '(无 gameId)') + (info && info.pluginVersion ? ('   ·   v' + info.pluginVersion) : ''))))
+
+      // ── 读卡失败 / 非游玩对话 ────────────────────────────────────────
+      if (!gameId) {
+        body.push(h('div', { style: { ...F, marginTop: 8, color: C.warn } }, '⚠️ 没有 gameId —— 请先在左侧打开一局游玩。'))
+      } else if (cfg.error) {
+        const isSession = String(gameId).startsWith('session-')
+        body.push(h('div', { style: { ...F, marginTop: 8, color: C.warn, whiteSpace: 'pre-wrap' } },
+          '⚠️ 读不到这一局的卡：' + cfg.error +
+          (isSession ? '\n\n这看起来是「工作台对话」而不是游玩局 —— 请从左侧「游玩历史」进入具体一局再看。' : '')))
+      } else if (c && !c.ok) {
+        body.push(h('div', { style: { ...F, marginTop: 8, color: C.warn, whiteSpace: 'pre-wrap' } },
+          '⚠️ 卡里没有可用的 RubyAnalyzer（present=' + String(c.present) + ' / reason=' + String(c.reason) + '）'))
+      }
+
+      // ── 首屏 KPI ────────────────────────────────────────────────────
+      if (gameId && c && c.ok) {
+        body.push(h('div', { style: { display: 'flex', gap: 8, marginTop: 4 } },
+          h(Kpi, { label: '周期长度', value: c.cycleLength || '—', color: C.info }),
+          h(Kpi, { label: '启用任务', value: enabledCount + '/' + taskItems.length }),
+          h(Kpi, { label: '当前 turn', value: turn === null ? '—' : turn }),
+          h(Kpi, { label: '周期位置', value: pos === null ? '—' : pos + ' / ' + cyc, color: C.info }),
+          h(Kpi, {
+            label: '本轮该触发',
+            value: thisRow && thisRow.hits.length ? thisRow.hits.length + ' 个' : '空转',
+            color: thisRow && thisRow.hits.length ? C.pass : C.todo,
+            hint: thisRow && thisRow.hits.length ? thisRow.hits.join('、') : '',
+          })))
+
+        const warnBits = []
+        if ((c.collisions || []).length) warnBits.push(c.collisions.length + ' 处位置碰撞')
+        if ((c.warnings || []).length) warnBits.push(c.warnings.length + ' 条警告')
+        if (warnBits.length) {
+          body.push(h('div', { style: { ...F, marginTop: 6, color: C.warn, fontSize: 10.5, opacity: .85 } },
+            '⚠️ ' + warnBits.join(' · ') + '（明细见底部诊断）'))
+        }
+      }
+
+      // ── 任务列表（主操作区）──────────────────────────────────────────
+      if (gameId) {
+        body.push(h(Section, {
+          title: '任务列表',
+          right: h('span', { style: { ...F, fontSize: 10, opacity: .6 } },
+            (taskItems.length ? (taskItems.length + ' 个任务 · 周期 ' + (cyc || (taskList.data && taskList.data.cycleLength) || '?')) : (taskList.busy ? '读取中…' : '')) +
+            (nextRow ? ' · 下次触发 第 ' + nextRow.turn + ' 轮' : '')),
+        },
+          taskList.error
+            ? h('div', { style: { ...F, color: C.fail } }, '❌ ' + taskList.error)
+            : (taskList.data && taskList.data.error)
+              ? h('div', { style: { ...F, color: C.fail, whiteSpace: 'pre-wrap' } }, '❌ ' + taskList.data.error)
+              : taskItems.length
+                ? taskItems.map((t, i) => h(TaskCard, { key: i, t }))
+                : h('div', { style: { ...F, opacity: .55, fontSize: 11 } },
+                  taskItems.length === 0 && !c
+                    ? (taskList.busy ? '读取中…' : '这一局没有可列出的任务')
+                    : '没有可运行的任务')))
+      }
+
+      // ── 最近一次运行结果 ────────────────────────────────────────────
+      if (rt && !rt.busy) {
+        const res = (rt.tasks && rt.tasks[0]) || null
+        const bad = Boolean(rt.error) || !res || !res.ok
+        const pk = res ? (pkMap.get(res.name) || pkMap.get(rt.spec)) : pkMap.get(rt.spec)
+        body.push(h(Section, {
+          title: '最近一次运行结果',
+          right: h(Btn, { label: '关闭', onClick: () => setRt(null) }),
+        },
+          h('div', {
+            style: {
+              padding: '8px 10px', borderRadius: 8, background: C.soft,
+              border: '1px solid ' + (bad ? C.fail : C.pass) + '66',
+            },
+          },
+            h('div', { style: { ...F, fontWeight: 700, marginBottom: 4, color: bad ? C.fail : C.pass } },
+              (bad ? '❌ ' : '✅ ') + (rt.spec || '(未命名任务)') +
+              (res && res.name && res.name !== rt.spec ? ('  →  ' + res.name) : '')),
+            res ? h('div', null,
+              h(Field, { k: 'promptKey', v: pk }),
+              h(Field, { k: '输出变量', v: res.outputVar }),
+              res.promptChars !== undefined && res.promptChars !== null
+                ? h(Field, { k: '提示词字数', v: res.promptChars + ' 字' })
+                : null,
+              h(Field, { k: '产出字数', v: (res.chars || 0) + ' 字', color: res.chars ? C.pass : C.warn }),
+              h(Field, { k: '耗时', v: (res.ms !== undefined && res.ms !== null ? res.ms : rt.elapsed) + ' ms' }),
+              res.reason ? h(Field, { k: '原因', v: res.reason, color: C.warn }) : null,
+              rt.turn ? h(Field, { k: '轮次', v: rt.turn }) : null) : null,
+            rt.error ? h('div', { style: { ...F, fontSize: 11, color: C.fail, whiteSpace: 'pre-wrap' } }, rt.error) : null,
+            rt.previewText ? h('div', {
+              style: {
+                marginTop: 6, paddingTop: 6, borderTop: '1px solid ' + C.soft,
+                ...F, fontSize: 11, opacity: .9, whiteSpace: 'pre-wrap',
+                maxHeight: 132, overflow: 'auto',
+              },
+            }, rt.previewText.length > 240 ? rt.previewText.slice(0, 240) + '…' : rt.previewText) : null,
+            (res && (res.outputKey || res.outputVar)) ? h('div', { style: { marginTop: 6 } },
+              h(Btn, { label: '看完整产出', onClick: () => readKey(res.outputKey || res.outputVar) })) : null)))
+      } else if (rt && rt.busy) {
+        body.push(h('div', { style: { ...F, marginTop: 12, opacity: .6 } }, '⏳ 正在跑「' + (rt.spec || '') + '」…'))
+      }
+
+      // ── 产出全文 ────────────────────────────────────────────────────
       if (rk && rk.content) {
-        body.push(h(Section, { title: '📖 ' + (rk.key || '产出') },
+        body.push(h(Section, { title: '产出 · ' + (rk.key || ''), right: h(Btn, { label: '关闭', onClick: () => setRk(null) }) },
           h('div', {
             style: {
               padding: '10px 12px', borderRadius: 8, border: '1px solid ' + C.line,
@@ -231,35 +423,64 @@ window.__ModuleLoader__.load({
           }, rk.content)))
       } else if (rk && rk.error) {
         body.push(h('div', { style: { ...F, color: C.fail, marginTop: 8 } }, '❌ ' + rk.error))
+      } else if (rk && rk.unusable) {
+        body.push(h('div', { style: { ...F, color: C.warn, marginTop: 8, fontSize: 11 } },
+          '⚠️ 读不到这一条的文本（宿主导出格式异常，已记日志）。任务本身可能已经跑完，可在诊断区看 read-key 返回。'))
       }
 
-      // ---- 顶部：标题 + 刷新 ----
-      body.push(h('div', {
-        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 },
-      },
-        h('div', null,
-          h('div', { style: { ...F, fontWeight: 700, fontSize: 13 } }, 'RUBY 兼容执行器'),
-          h('div', { style: { ...F, fontSize: 10, opacity: .55, ...MONO } }, gameId || '(无 gameId)')),
-        h('div', { style: { display: 'flex', gap: 6 } },
-          h(Btn, { label: rnBusy ? '运行中…' : '手动跑一次', onClick: doRun, busy: rnBusy }),
-          h(Btn, { label: pbBusy ? '探测中…' : '后台探针', onClick: doProbe, busy: pbBusy }),
-          h(Btn, { label: busy ? '读取中…' : '重新读取', onClick: () => { reloadCfg(); reloadPrev(); reloadSt() }, busy }))))
+      // ── 折叠诊断区 ──────────────────────────────────────────────────
+      const diag = []
 
-      // 手动跑一次的结果
-      if (rn) {
-        const rows = rn.results || []
-        body.push(h('div', {
+      diag.push(h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 } },
+        h(Btn, { label: pbBusy ? '探测中…' : '后台探针', onClick: doProbe, busy: pbBusy }),
+        h(Btn, {
+          label: busy ? '读取中…' : '重新读取',
+          onClick: () => { reloadCfg(); reloadPrev(); reloadSt(); taskList.run() },
+          busy,
+        }),
+        h(Btn, { label: rnBusy ? '补跑中…' : '按当前位置补跑一次', onClick: doRun, busy: rnBusy })))
+
+      diag.push(h('div', { style: { ...F, fontSize: 10, opacity: .5, marginTop: 4 } },
+        '「按当前位置补跑一次」= 把当前周期位置上的全部任务跑一遍（可能 0 个、也可能多个），不指定某一条；只跑某一条请用上面任务卡里的按钮。'))
+
+      // 探针结果
+      if (pb) {
+        const okBg = pb.bg && pb.bg.provider && pb.bg.model
+        const taskText = typeof pb.task === 'string'
+          ? pb.task
+          : (pb.task && typeof pb.task.text === 'string' ? pb.task.text : '')
+        const okTask = Boolean(taskText.trim())
+        diag.push(h('div', {
           style: {
-            marginTop: 8, padding: '7px 9px', borderRadius: 8, border: '1px solid ' + (rn.error ? C.fail : C.pass) + '66',
-            background: C.soft, ...F,
+            marginTop: 8, padding: '7px 9px', borderRadius: 8,
+            border: '1px solid ' + (okTask ? C.pass : C.warn) + '66', background: C.soft,
+            whiteSpace: 'pre-wrap', ...F, fontSize: 10.5,
           },
         },
           h('div', { style: { fontWeight: 700, marginBottom: 4 } },
-            rn.error ? ('❌ ' + rn.error) : ('✅ 跑了 ' + rows.length + ' 个任务 · turn ' + rn.turn + ' · 位置 ' + rn.position + '/' + rn.cycleLength)),
-          rn.reason ? h('div', { style: { fontSize: 10.5, opacity: .7, marginBottom: 4 } }, rn.reason + (rn.planned ? ('（预演 第 ' + rn.planned.turn + ' 轮 · 位置 ' + rn.planned.position + '）') : '')) : null,
-          ...rows.map((r, i) => h('div', {
+            okTask ? '✅ 后台通道可用' : (okBg ? '⚠️ 有模型但未返回内容' : '⚠️ 本局没配后台模型')),
+          'backgroundModel: ' + (pb.bg ? JSON.stringify(pb.bg) : (pb.bgErr || 'null')) + '\n' +
+          'runTask(' + (pb.ms || 0) + 'ms): ' +
+            (okTask ? ('「' + taskText.slice(0, 80) + '」') : (pb.taskErr || JSON.stringify(pb.task || null)))))
+      }
+
+      // 补跑结果
+      if (rn) {
+        const rrows = rn.results || []
+        diag.push(h('div', {
+          style: {
+            marginTop: 8, padding: '7px 9px', borderRadius: 8,
+            border: '1px solid ' + (rn.error ? C.fail : C.pass) + '66', background: C.soft, ...F, fontSize: 10.5,
+          },
+        },
+          h('div', { style: { fontWeight: 700, marginBottom: 4 } },
+            rn.error
+              ? ('❌ ' + rn.error)
+              : ('✅ 跑了 ' + rrows.length + ' 个任务 · turn ' + rn.turn + ' · 位置 ' + rn.position + '/' + rn.cycleLength)),
+          rn.reason ? h('div', { style: { opacity: .7, marginBottom: 4 } }, rn.reason + (rn.planned ? ('（预演 第 ' + rn.planned.turn + ' 轮 · 位置 ' + rn.planned.position + '）') : '')) : null,
+          ...rrows.map((r, i) => h('div', {
             key: i,
-            style: { fontSize: 10.5, padding: '3px 0', borderTop: i ? '1px solid ' + C.soft : 'none', whiteSpace: 'pre-wrap' },
+            style: { padding: '3px 0', borderTop: i ? '1px solid ' + C.soft : 'none', whiteSpace: 'pre-wrap' },
           },
             r.error
               ? ('❌ ' + (r.promptKey || '?') + ' — ' + r.error)
@@ -269,34 +490,12 @@ window.__ModuleLoader__.load({
                 (r.preview ? ('\n    ' + r.preview) : ''))))))
       }
 
-      // 探针结果
-      if (pb) {
-        const okBg = pb.bg && pb.bg.provider && pb.bg.model
-        // runTask 返回的是对象 {text} ⇒ 之前只认字符串，误判成失败
-        const taskText = typeof pb.task === 'string'
-          ? pb.task
-          : (pb.task && typeof pb.task.text === 'string' ? pb.task.text : '')
-        const okTask = Boolean(taskText.trim())
-        body.push(h('div', {
-          style: {
-            marginTop: 8, padding: '7px 9px', borderRadius: 8,
-            border: '1px solid ' + (okTask ? C.pass : C.warn) + '66', background: C.soft,
-            whiteSpace: 'pre-wrap', ...F,
-          },
-        },
-          h('div', { style: { fontWeight: 700, marginBottom: 4 } },
-            okTask ? '✅ 后台通道可用' : (okBg ? '⚠️ 有模型但未返回内容' : '⚠️ 本局没配后台模型')),
-          h('div', { style: { fontSize: 11, opacity: .9 } },
-            'backgroundModel: ' + (pb.bg ? JSON.stringify(pb.bg) : (pb.bgErr || 'null')) +
-            '\nrunTask(' + (pb.ms || 0) + 'ms): ' + (okTask ? ('「' + taskText.slice(0, 80) + '」') : (pb.taskErr || JSON.stringify(pb.task || null))))))
-      }
-
-      // ---- 实时通道 ----
+      // 实时通道
       const wsOk = typeof ui.watchState === 'function'
       const wtOk = typeof ui.watchTurnState === 'function'
-      body.push(h('div', {
+      diag.push(h('div', {
         style: {
-          display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center',
+          display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginTop: 10,
           padding: '6px 8px', borderRadius: 8, border: '1px solid ' + C.line, background: C.soft,
         },
       },
@@ -309,41 +508,33 @@ window.__ModuleLoader__.load({
         snap ? h(Badge, { text: 'ruby-status 已有推送', color: C.pass })
           : h(Badge, { text: 'ruby-status 无推送', color: C.todo })))
 
-      // ---- 读卡失败 / 非游玩对话 ----
-      if (!gameId) {
-        body.push(h('div', { style: { ...F, marginTop: 14, color: C.warn } }, '⚠️ 没有 gameId —— 请先在左侧打开一局游玩。'))
-      } else if (cfg.error) {
-        const isSession = String(gameId).startsWith('session-')
-        body.push(h('div', { style: { ...F, marginTop: 14, color: C.warn, whiteSpace: 'pre-wrap' } },
-          '⚠️ 读不到这一局的卡：' + cfg.error +
-          (isSession ? '\n\n这看起来是「工作台对话」而不是游玩局 —— 请从左侧「游玩历史」进入具体一局再看。' : '')))
-      } else if (c && !c.ok) {
-        body.push(h('div', { style: { ...F, marginTop: 14, color: C.warn, whiteSpace: 'pre-wrap' } },
-          '⚠️ 卡里没有可用的 RubyAnalyzer（present=' + String(c.present) + ' / reason=' + String(c.reason) + '）'))
-      }
+      // 宿主接口 / 日志路径
+      diag.push(h('div', { style: { marginTop: 10 } },
+        h(Field, { k: '插件版本', v: info ? (info.pluginVersion + ' · apiVersion ' + info.apiVersion + ' · 接口 ' + info.presentCount) : '—' }),
+        h(Field, { k: '日志文件', v: (info && info.logFile) || '%TEMP%\\dsh-ruby-runtime\\runtime.jsonl' }),
+        info && info.missing && info.missing.length
+          ? h(Field, { k: '缺失接口', v: info.missing.join(', '), color: C.warn })
+          : null,
+        h(Field, {
+          k: 'list-tasks',
+          v: taskList.error
+            ? ('❌ ' + taskList.error)
+            : (taskList.busy ? '读取中…' : JSON.stringify(taskList.data || null).slice(0, 300)),
+          color: taskList.error ? C.fail : undefined,
+        }),
+        rk ? h(Field, {
+          k: 'read-key',
+          v: JSON.stringify({ key: rk.key, len: (rk.content || '').length, head: String(rk.content || '').slice(0, 80) }),
+        }) : null,
+        (c && (c.collisions || []).length)
+          ? h(Field, { k: '位置碰撞', v: JSON.stringify(c.collisions), color: C.warn })
+          : null,
+        (c && (c.warnings || []).length)
+          ? h(Field, { k: '警告', v: c.warnings.join(' | '), color: C.warn })
+          : null))
 
-      // ---- KPI ----
       if (c && c.ok) {
-        body.push(h('div', { style: { display: 'flex', gap: 8, marginTop: 12 } },
-          h(Kpi, { label: '周期长度', value: c.cycleLength || '—', color: C.info }),
-          h(Kpi, { label: '启用任务', value: (c.tasks || []).filter((t) => t.enabled).length + '/' + (c.tasks || []).length }),
-          h(Kpi, { label: '分析启用', value: c.analysisEnabled ? '是' : '否', color: c.analysisEnabled ? C.pass : C.todo }),
-          h(Kpi, { label: '参考池', value: c.refPool + ' 条' })))
-
-        // ---- 当前 ----
-        body.push(h(Section, { title: '当前状态' },
-          h('div', { style: { display: 'flex', gap: 8 } },
-            h(Kpi, { label: 'DSH turn', value: turn === null ? '—' : turn }),
-            h(Kpi, { label: '周期位置', value: pos === null ? '—' : pos + ' / ' + cyc, color: C.info }),
-            h(Kpi, { label: '本轮该触发', value: thisRow && thisRow.hits.length ? thisRow.hits.length + ' 个' : '空转', color: thisRow && thisRow.hits.length ? C.pass : C.todo }),
-            h(Kpi, {
-              label: '下次触发',
-              value: nextRow ? '第 ' + nextRow.turn + ' 轮' : '—',
-              hint: nextRow ? nextRow.hits.join('、') : '',
-              color: C.warn,
-            })))) 
-
-        // ---- 验收 ----
+        // 验收状态
         const checks = [
           ['L1', '结构', 'PASS', C.pass],
           ['L2', '调度', 'PASS', C.pass],
@@ -353,7 +544,7 @@ window.__ModuleLoader__.load({
           ['L6', '持久化', 'PASS', C.pass],
           ['L7', '卡片', 'PASS', C.pass],
         ]
-        body.push(h(Section, { title: '验收状态 (L1–L6)' },
+        diag.push(h(Section, { title: '验收状态' },
           h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
             ...checks.map(([id, name, stt, col]) =>
               h('div', {
@@ -367,22 +558,22 @@ window.__ModuleLoader__.load({
                 h('span', { style: { ...F, opacity: .85 } }, name),
                 h(Badge, { text: stt, color: col }))))))
 
-        // ---- 任务表 ----
+        // 任务表（只字段）
         const all = []
         if (c.startup) all.push(c.startup)
         all.push(...(c.tasks || []))
-        body.push(h(Section, {
+        diag.push(h(Section, {
           title: '任务表（只字段）',
           right: h('span', { style: { ...F, fontSize: 10, opacity: .5 } }, '共 ' + all.length + ' 项'),
         },
-          h('table', { style: { width: '100%', borderCollapse: 'collapse', ...F } },
+          h('table', { style: { width: '100%', borderCollapse: 'collapse', ...F, fontSize: 10.5 } },
             h('thead', null,
               h('tr', null,
                 ...['', 'id', '名称', '位置', 'promptKey', '输出变量'].map((t, i) =>
                   h('th', {
                     key: i,
                     style: {
-                      textAlign: 'left', fontWeight: 600, fontSize: 10.5, opacity: .6,
+                      textAlign: 'left', fontWeight: 600, fontSize: 10, opacity: .6,
                       padding: '3px 5px', borderBottom: '1px solid ' + C.line, whiteSpace: 'nowrap',
                     },
                   }, t)))),
@@ -398,11 +589,11 @@ window.__ModuleLoader__.load({
                 h('td', { style: { padding: '3px 5px', borderBottom: '1px solid ' + C.soft, opacity: .8 } }, t.promptKey || '—'),
                 h('td', { style: { padding: '3px 5px', borderBottom: '1px solid ' + C.soft, ...MONO, opacity: .8 } }, t.outputVar || '—')))))))
 
-        // ---- 排期 ----
+        // 排期预览
         if (rows.length) {
           const from = turn === null ? 1 : Math.max(1, turn - 3)
           const slice = rows.filter((r) => r.turn >= from && r.turn <= from + 20)
-          body.push(h(Section, { title: '排期预览（位置 = ((轮-1) % ' + cyc + ') + 1）' },
+          diag.push(h(Section, { title: '排期预览（位置 = ((轮-1) % ' + cyc + ') + 1）' },
             h('div', { style: { display: 'flex', flexDirection: 'column', gap: 2 } },
               ...slice.map((r) => {
                 const cur = r.turn === turn
@@ -417,21 +608,36 @@ window.__ModuleLoader__.load({
                 },
                   h('span', { style: { ...F, ...MONO, width: 46, opacity: .7 } }, '轮 ' + r.turn),
                   h('span', { style: { ...F, ...MONO, width: 52, opacity: .55 } }, '位置 ' + r.pos),
-                  h('span', {
-                    style: { ...F, fontWeight: hit ? 700 : 400, color: hit ? C.pass : C.dim },
-                  }, hit ? r.hits.join('、') : '—'),
+                  h('span', { style: { ...F, fontWeight: hit ? 700 : 400, color: hit ? C.pass : C.dim } },
+                    hit ? r.hits.join('、') : '—'),
                   cur ? h(Badge, { text: '当前', color: C.info }) : null)
               }))))
         }
-
-        // 警告
-        const warns = []
-        if ((c.collisions || []).length) warns.push('位置碰撞：' + JSON.stringify(c.collisions))
-        if ((c.warnings || []).length) warns.push('警告：' + c.warnings.join(' | '))
-        if (warns.length) {
-          body.push(h('div', { style: { ...F, marginTop: 10, color: C.warn, whiteSpace: 'pre-wrap' } }, warns.join('\n')))
-        }
       }
+
+      // 原始 config
+      diag.push(h('div', { style: { marginTop: 12 } },
+        h(Btn, {
+          label: showRaw ? '收起原始 config' : '原始 config JSON',
+          onClick: () => setShowRaw((v) => !v),
+        }),
+        showRaw ? h('pre', {
+          style: {
+            ...F, fontSize: 10, padding: 8, marginTop: 6, borderRadius: 6,
+            border: '1px solid ' + C.line, background: C.soft,
+            whiteSpace: 'pre-wrap', maxHeight: 260, overflow: 'auto',
+          },
+        }, JSON.stringify(c, null, 2)) : null))
+
+      body.push(h('div', { style: { marginTop: 18, borderTop: '1px solid ' + C.line, paddingTop: 8 } },
+        h('button', {
+          onClick: () => setDiagOpen((v) => !v),
+          style: {
+            ...F, fontSize: 11, cursor: 'pointer', background: 'transparent',
+            border: 'none', color: 'inherit', opacity: .7, padding: 0, textAlign: 'left',
+          },
+        }, (diagOpen ? '▾ ' : '▸ ') + '诊断（后台探针 / 重新读取 / 原始 config / 日志）'),
+        diagOpen ? h('div', null, ...diag) : null))
 
       return h('div', { style: { ...F, padding: 12, height: '100%', overflow: 'auto' } }, ...body)
     }
@@ -447,7 +653,7 @@ window.__ModuleLoader__.load({
         }
         ui.registerPanel({
           id: 'ruby-runtime',
-          title: 'ROI · RUBY 诊断',
+          title: 'RUBY 周期分析',
           render: ({ gameId }) => h(UiContext.Provider, { value: ui }, h(RubyPanel, { gameId })),
         })
 

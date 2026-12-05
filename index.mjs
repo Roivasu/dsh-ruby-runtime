@@ -26,7 +26,7 @@ import { createRunner } from './l4-run.mjs'
 import { positionFor } from './schedule.js'
 
 export const name = 'dsh-ruby-runtime'
-export const PLUGIN_VERSION = '0.2.1'
+export const PLUGIN_VERSION = '0.2.2'
 export const inject = ['tavern']
 
 const PREFIX = name + '/'
@@ -66,7 +66,7 @@ function inventory(api) {
 function publicConfig(cfg) {
   if (!cfg) return null
   const t = (x) => ({
-    kind: x.kind, id: x.id, name: x.displayName, enabled: x.enabled,
+    kind: x.kind, id: x.id, name: x.displayName, enabled: x.enabled === true,
     positions: x.positions, promptKey: x.promptKey, outputVar: x.outputVarName,
     refs: Array.isArray(x.useReferences) ? x.useReferences.length : 0,
   })
@@ -124,6 +124,7 @@ export function apply(ctx) {
     apiVersion: ctx.tavern.apiVersion,
     presentCount: inv.presentCount,
     missing: inv.missing,
+    logFile: LOG_FILE,
     at: new Date().toISOString(),
   }))
 
@@ -165,18 +166,81 @@ export function apply(ctx) {
   })
 
   // ── A 方案：卡内「分析」按钮的功能替代（DSH 无斜杠命令，改走 handle）──
+  // ⭐ v0.2.2：给返回的任务补 ms（面板要显示耗时；l4-run.runByPrompt 不含该字段）
   ctx.tavern.handle(PREFIX + 'run-task', async (payload) => {
     const gameId = String(payload?.gameId ?? '')
     const spec = String(payload?.spec ?? payload?.task ?? '')
     if (!gameId) return { tasks: [], error: '缺少 gameId' }
-    try { return await l4Runner.runByPrompt({ gameId, spec }) } catch (e) { return { tasks: [], error: String(e?.message || e) } }
+    const t0 = Date.now()
+    try {
+      const r = await l4Runner.runByPrompt({ gameId, spec })
+      const ms = Date.now() - t0
+      if (r && Array.isArray(r.tasks)) r.tasks = r.tasks.map((t) => ({ ...t, ms }))
+      return r
+    } catch (e) { return { tasks: [], error: String(e?.message || e) } }
   })
+
+  // ⭐ v0.2.2：read-key 加一层兜底。l4-run.readByKey 在「旧格式 outputs」分支里做
+  //   String(v?.text)，当 text 是嵌套对象时会返回字面量 "[object Object]"（l4-run 不在本版可改范围）。
+  //   这里只在主路径读不出**可用文本**时，直接读本轮 turnData 深度取字符串。
+  const unusableText = (s) => typeof s !== 'string' || !s.trim() || s === '[object Object]'
+  const norm2 = (s) => String(s || '').toLowerCase().replace(/[\s_\-【】\[\]（）()]/g, '')
+  const deepText = (val, depth = 0) => {
+    if (typeof val === 'string') return val
+    if (!val || depth > 4) return ''
+    if (Array.isArray(val)) {
+      let best = ''
+      for (const v of val) { const t = deepText(v, depth + 1); if (t.length > best.length) best = t }
+      return best
+    }
+    if (typeof val === 'object') {
+      if (typeof val.text === 'string') return val.text
+      let best = ''
+      for (const k of ['value', 'content', 'body', 'data']) {
+        const t = deepText(val[k], depth + 1)
+        if (t.length > best.length) best = t
+      }
+      if (best) return best
+      for (const v of Object.values(val)) {
+        const t = deepText(v, depth + 1)
+        if (t.length > best.length) best = t
+      }
+      return best
+    }
+    return ''
+  }
 
   ctx.tavern.handle(PREFIX + 'read-key', async (payload) => {
     const gameId = String(payload?.gameId ?? '')
     const key = String(payload?.key ?? '')
     if (!gameId) return { content: '', error: '缺少 gameId' }
-    try { return await l4Runner.readByKey({ gameId, key }) } catch (e) { return { content: '', error: String(e?.message || e) } }
+    let out
+    try { out = await l4Runner.readByKey({ gameId, key }) } catch (e) { out = { content: '', error: String(e?.message || e) } }
+    if (!unusableText(out && out.content)) return out
+    try {
+      const st = await ctx.tavern.getTurnState({ gameId })
+      const turn = st?.turn
+      const got = typeof ctx.tavern.readTurnData === 'function'
+        ? await ctx.tavern.readTurnData({ gameId, turn })
+        : null
+      const outs = got && got.data && got.data.outputs
+      if (outs && typeof outs === 'object') {
+        const keys = Object.keys(outs)
+        const hit = keys.find((k) => k === key || norm2(k) === norm2(key)) ||
+          keys.find((k) => {
+            const v = outs[k]
+            return norm2(v && (v.outputKey || v.title)) === norm2(key)
+          })
+        const text = hit ? deepText(outs[hit]) : ''
+        if (text.trim()) {
+          log('read-key-fallback', { gameId, key, hit, chars: text.length })
+          return { key, content: text, turn, fallback: true }
+        }
+      }
+    } catch (e) {
+      log('read-key-fallback-failed', { gameId, key, err: String(e?.message || e).slice(0, 200) })
+    }
+    return out
   })
 
   try {
