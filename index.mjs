@@ -26,7 +26,7 @@ import { createRunner } from './l4-run.mjs'
 import { positionFor } from './schedule.js'
 
 export const name = 'dsh-ruby-runtime'
-export const PLUGIN_VERSION = '0.2.3'
+export const PLUGIN_VERSION = '0.2.4'
 export const inject = ['tavern']
 
 const PREFIX = name + '/'

@@ -1,6 +1,6 @@
 {
   "name": "dsh-ruby-runtime",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "在 DSH Tavern 里执行 RUBY 卡的周期分析契约：读卡、排期、后台分析、结果回注。不改卡、不写世界书。",
   "type": "module",
   "exports": {

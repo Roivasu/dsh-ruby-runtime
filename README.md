@@ -71,3 +71,13 @@ RUBY 卡把「周期分析」写在卡里：`presets[0].tasks[]` 里每个任务
 
 PolyForm Noncommercial 1.0.0 —— 非商用随便改、随便 fork；商用就别了。
 全文见 LICENSE。
+
+## 附带：RUBY 化 skill
+
+`skills/ruby-izing/` 是一套「怎么给没有 RUBY 的卡加周期分析」的作业手册，不是插件的一部分（装了也不会自动生效），给会用 AI 改卡的人当参考：
+
+- `SKILL.md` —— 六步工作流：判形态 / 选范式 / 排位置 / 写提示词 / 落卡 / 校验
+- `references/experience.md` —— 60+ 条经验，按 D/S/P/F/T/V/C/Q 八类编号，标了 ✅实测 / ⚠️待验证 / ⛔已证伪
+- `templates/` —— 五段骨架提示词模板、分析约束库模板
+
+数据来源：3 张真卡改造 + 2 张优秀样本拆解 + 外部 AI 两轮审议。
