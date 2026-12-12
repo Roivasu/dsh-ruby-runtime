@@ -50,17 +50,6 @@ window.__ModuleLoader__.load({
         }, h('span', null, title), right || null),
         children)
 
-    const Kpi = ({ label, value, hint, color }) =>
-      h('div', {
-        style: {
-          flex: '1 1 0', minWidth: 78, padding: '7px 9px', borderRadius: 8,
-          border: '1px solid ' + C.line, background: C.soft,
-        },
-      },
-        h('div', { style: { ...F, fontSize: 17, fontWeight: 700, color: color || 'inherit', lineHeight: 1.2 } }, value),
-        h('div', { style: { ...F, fontSize: 10.5, opacity: .65, marginTop: 2 } }, label),
-        hint ? h('div', { style: { ...F, fontSize: 10, opacity: .5 } }, hint) : null)
-
     const Btn = ({ label, onClick, busy, primary, disabled, title }) =>
       h('button', {
         onClick,
@@ -87,6 +76,25 @@ window.__ModuleLoader__.load({
           style: { ...MONO, color: color || 'inherit', wordBreak: 'break-all', minWidth: 0 },
         }, (v === '' || v === null || v === undefined) ? '—' : String(v)))
 
+    // 结算日志（诊断区用）：宿主从 runtime.jsonl 里挑出的 settle / seq 修正记录
+    const fmtLogItem = (it) => {
+      const e = String(it.event || '?')
+      const at = String(it.at || '').replace('T', ' ').slice(5, 19)
+      if (e === 'l4-settle') {
+        const hits = Array.isArray(it.hits) ? it.hits : []
+        return at + '  settle  raw=' + it.turn + '  seq=' + it.seqTurn + '  pos=' + it.position + '/' + it.cycleLength +
+          '  hit=' + (hits.length ? hits.join('、') : '空')
+      }
+      if (e === 'turn-seq-corrected') return at + '  seq 修正 raw=' + it.raw + ' → seq=' + it.seq + '（差 ' + it.delta + '）'
+      if (e === 'l4-done') return at + '  结算完成 results=' + ((it.results && it.results.length) || 0)
+      if (e === 'l4-run-task') return at + '  单条运行 ' + (it.hit || it.spec) + ' ok=' + it.ok
+      if (e === 'l4-no-config') return at + '  ⚠️ 结算时读不到配置（' + (it.reason || '') + '）'
+      if (e === 'l4-no-turn') return at + '  ⚠️ 结算时没有 turn'
+      if (e === 'l4-error') return at + '  ❌ ' + (it.err || '')
+      if (e === 'handlers-registered') return at + '  插件就绪 handlers=' + ((it.handlers || []).length)
+      return at + '  ' + e + ' ' + JSON.stringify(it).slice(0, 90)
+    }
+
     function useHostCall(ui, cmd, args) {
       const [state, setState] = React.useState({ busy: true, error: '', data: null })
       const key = JSON.stringify(args || null)
@@ -108,7 +116,8 @@ window.__ModuleLoader__.load({
       const [cfg, reloadCfg] = useHostCall(ui, 'config', { gameId })
       const [prev, reloadPrev] = useHostCall(ui, 'preview', { gameId, upto: 48 })
       const [st, reloadSt] = useHostCall(ui, 'state', { gameId })
-      const taskList = useHostCall(ui, 'list-tasks', { gameId })
+      const [taskList, reloadTasks] = useHostCall(ui, 'list-tasks', { gameId })
+      const [settleLog, reloadSettle] = useHostCall(ui, 'diag-settle', { n: 12 })
 
       const [snap, setSnap] = React.useState(null)
       const [live, setLive] = React.useState(null)
@@ -141,12 +150,25 @@ window.__ModuleLoader__.load({
 
       const busy = cfg.busy || prev.busy || st.busy || taskList.busy
       const c = cfg.data || null
-      const turn = st.data && Number.isInteger(st.data.turn) ? st.data.turn : null
-      const cyc = c && c.cycleLength ? c.cycleLength : 0
-      const pos = turn !== null && cyc ? ((turn - 1) % cyc) + 1 : null
+      const sd = st.data || null
+      const turn = sd && Number.isInteger(sd.turn) ? sd.turn : null          // 宿主 raw turn（重生成会虚高）
+      const seqTurn = sd && Number.isInteger(sd.seqTurn) ? sd.seqTurn : null // 真实轮次（= 实际回复条数）
+      const effTurn = seqTurn || turn                                        // 周期口径一律用它
+      const turnDelta = (turn && seqTurn) ? turn - seqTurn : 0
+      const cyc = (sd && sd.cycleLength) || (c && c.cycleLength) || 0
+      const pos = sd && Number.isInteger(sd.positionBySeq)
+        ? sd.positionBySeq
+        : (effTurn !== null && cyc ? ((effTurn - 1) % cyc) + 1 : null)
       const rows = (prev.data && prev.data.rows) || []
-      const thisRow = turn !== null ? rows.find((r) => r.turn === turn) : null
-      const nextRow = turn !== null ? rows.find((r) => r.turn > turn && r.hits && r.hits.length) : null
+      const thisRow = effTurn !== null
+        ? (sd && Array.isArray(sd.hitsAtSeq) ? { turn: effTurn, pos, hits: sd.hitsAtSeq } : rows.find((r) => r.turn === effTurn))
+        : null
+      const nextRow = sd && sd.nextBySeq
+        ? { turn: sd.nextBySeq.turn, pos: sd.nextBySeq.position, hits: sd.nextBySeq.hits }
+        : (effTurn !== null ? rows.find((r) => r.turn > effTurn && r.hits && r.hits.length) : null)
+      // 按 raw 口径会命中什么（只用于诊断，解释"面板说过该跑、实际没跑"）
+      const rawHits = (sd && Array.isArray(sd.hitsAtRaw)) ? sd.hitsAtRaw : []
+      const rawPos = sd && Number.isInteger(sd.positionByRaw) ? sd.positionByRaw : null
 
       const listed = (taskList.data && taskList.data.tasks) || []
 
@@ -174,7 +196,6 @@ window.__ModuleLoader__.load({
         push(c.startup, 'startup')
         for (const t of c.tasks || []) push(t, 'task')
       }
-      const enabledCount = taskItems.filter((t) => t.enabled).length
 
       // 任务名 → promptKey（list-tasks 不含 promptKey，从 config 补）
       const pkMap = new Map()
@@ -246,8 +267,10 @@ window.__ModuleLoader__.load({
         Promise.resolve()
           .then(() => ui.callHost(ID + 'read-key', { gameId, key }))
           .then((r) => {
-            const content = goodText(r && r.content)
-            setRk({ busy: false, key, ...r, content, unusable: !content && !(r && r.error) })
+            const raw = typeof (r && r.content) === 'string' ? r.content : ''
+            const content = goodText(raw)
+            // raw 非空但不可用 = 宿主真的读坏了；raw 为空 = 这一条还没跑过（正常，不报警）
+            setRk({ busy: false, key, ...r, content, unusable: !content && !(r && r.error) && raw.trim() !== '' })
           })
           .catch((e) => setRk({ busy: false, key, error: String((e && e.message) || e), content: '' }))
       }
@@ -279,13 +302,9 @@ window.__ModuleLoader__.load({
             h('div', { style: { ...F, fontWeight: 600, display: 'flex', alignItems: 'center', flexWrap: 'wrap' } },
               t.name,
               t.kind === 'startup' ? h(Chip, { text: '开局', color: C.info }) : null,
-              t.constant ? h(Chip, { text: '常驻', color: C.info }) : null,
-              t.selective ? h(Chip, { text: '红灯', color: C.warn }) : null,
-              !t.enabled ? h(Chip, { text: '已停用', color: C.todo }) : null,
-              t.hasOutput ? h(Chip, { text: '有产出', color: C.pass }) : null),
-            h('div', { style: { ...F, fontSize: 9.5, opacity: .6 } },
-              '位置 ' + (t.positions && t.positions.length ? t.positions.join('/') : '—') +
-              (t.outputVar ? ('  ·  ' + t.outputVar) : '')),
+              !t.enabled ? h(Chip, { text: '已停用', color: C.todo }) : null),
+            h('div', { style: { ...F, fontSize: 9.5, opacity: .55 } },
+              '位置 ' + (t.positions && t.positions.length ? t.positions.join('/') : '—')),
             res ? h('div', { style: { ...F, fontSize: 9.5, marginTop: 2, color: okclr } },
               (res.ok ? '✅ ' : '⚠️ ') + (res.chars ? res.chars + ' 字' : '') + (res.reason ? ' ' + res.reason : '')) : null),
           h('div', { style: { display: 'flex', gap: 4, flexShrink: 0 } },
@@ -298,7 +317,7 @@ window.__ModuleLoader__.load({
               title: t.enabled ? ('只跑「' + t.name + '」这一条') : '任务已停用',
             }),
             (t.outputVar || t.outputKey) ? h(Btn, {
-              label: '看产出',
+              label: '看',
               onClick: () => readKey(readTarget),
               busy: rk && rk.busy && rk.key === readTarget,
             }) : null))
@@ -309,8 +328,8 @@ window.__ModuleLoader__.load({
       // ── 头部：只有标题（诊断按钮一律不进头部）─────────────────────────
       body.push(h('div', { style: { marginBottom: 10 } },
         h('div', { style: { ...F, fontWeight: 700, fontSize: 13 } }, 'RUBY 周期分析'),
-        h('div', { style: { ...F, fontSize: 10, opacity: .55 } },
-          (gameId || '(无 gameId)') + (info && info.pluginVersion ? ('   ·   v' + info.pluginVersion) : ''))))
+        h('div', { style: { ...F, fontSize: 10, opacity: .45 } },
+          info && info.pluginVersion ? ('v' + info.pluginVersion) : '')))
 
       // ── 读卡失败 / 非游玩对话 ────────────────────────────────────────
       if (!gameId) {
@@ -325,26 +344,32 @@ window.__ModuleLoader__.load({
           '⚠️ 卡里没有可用的 RubyAnalyzer（present=' + String(c.present) + ' / reason=' + String(c.reason) + '）'))
       }
 
-      // ── 首屏 KPI ────────────────────────────────────────────────────
+      // ── 首屏：只留「第 N / 周期」+「下次触发」────────────────────────
       if (gameId && c && c.ok) {
-        body.push(h('div', { style: { display: 'flex', gap: 8, marginTop: 4 } },
-          h(Kpi, { label: '周期长度', value: c.cycleLength || '—', color: C.info }),
-          h(Kpi, { label: '启用任务', value: enabledCount + '/' + taskItems.length }),
-          h(Kpi, { label: '当前 turn', value: turn === null ? '—' : turn }),
-          h(Kpi, { label: '周期位置', value: pos === null ? '—' : pos + ' / ' + cyc, color: C.info }),
-          h(Kpi, {
-            label: '本轮该触发',
-            value: thisRow && thisRow.hits.length ? thisRow.hits.length + ' 个' : '空转',
-            color: thisRow && thisRow.hits.length ? C.pass : C.todo,
-            hint: thisRow && thisRow.hits.length ? thisRow.hits.join('、') : '',
-          })))
+        const nowHits = (thisRow && thisRow.hits) || []
+        body.push(h('div', {
+          style: {
+            display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap',
+            marginTop: 2, padding: '8px 10px', borderRadius: 8,
+            border: '1px solid ' + C.line, background: C.soft,
+          },
+        },
+          h('span', { style: { ...F, fontSize: 20, fontWeight: 700, color: C.info, lineHeight: 1.1 } },
+            effTurn === null ? '—' : ('第 ' + effTurn)),
+          h('span', { style: { ...F, fontSize: 13, opacity: .6 } }, '/ ' + (cyc || '?') + ' 轮'),
+          h('span', { style: { flex: 1, minWidth: 0 } }),
+          nowHits.length
+            ? h('span', { style: { ...F, fontSize: 11, color: C.pass, fontWeight: 700 } }, '本轮：' + nowHits.join('、'))
+            : null,
+          h('span', { style: { ...F, fontSize: 11, opacity: .8 } },
+            nextRow ? ('下次 ' + nextRow.turn + ' 轮 · ' + nextRow.hits.join('、')) : '本周期内无后续触发')))
 
         const warnBits = []
         if ((c.collisions || []).length) warnBits.push(c.collisions.length + ' 处位置碰撞')
         if ((c.warnings || []).length) warnBits.push(c.warnings.length + ' 条警告')
         if (warnBits.length) {
-          body.push(h('div', { style: { ...F, marginTop: 6, color: C.warn, fontSize: 10.5, opacity: .85 } },
-            '⚠️ ' + warnBits.join(' · ') + '（明细见底部诊断）'))
+          body.push(h('div', { style: { ...F, marginTop: 4, color: C.warn, fontSize: 10, opacity: .6 } },
+            '⚠️ ' + warnBits.join(' · ') + '（诊断）'))
         }
       }
 
@@ -352,9 +377,8 @@ window.__ModuleLoader__.load({
       if (gameId) {
         body.push(h(Section, {
           title: '任务列表',
-          right: h('span', { style: { ...F, fontSize: 10, opacity: .6 } },
-            (taskItems.length ? (taskItems.length + ' 个任务 · 周期 ' + (cyc || (taskList.data && taskList.data.cycleLength) || '?')) : (taskList.busy ? '读取中…' : '')) +
-            (nextRow ? ' · 下次触发 第 ' + nextRow.turn + ' 轮' : '')),
+          right: h('span', { style: { ...F, fontSize: 10, opacity: .55 } },
+            taskItems.length ? (taskItems.length + ' 个') : (taskList.busy ? '读取中…' : '')),
         },
           taskList.error
             ? h('div', { style: { ...F, color: C.fail } }, '❌ ' + taskList.error)
@@ -422,10 +446,14 @@ window.__ModuleLoader__.load({
             },
           }, rk.content)))
       } else if (rk && rk.error) {
-        body.push(h('div', { style: { ...F, color: C.fail, marginTop: 8 } }, '❌ ' + rk.error))
+        body.push(h('div', { style: { ...F, color: C.fail, marginTop: 8, fontSize: 11 } }, '❌ ' + rk.error))
       } else if (rk && rk.unusable) {
         body.push(h('div', { style: { ...F, color: C.warn, marginTop: 8, fontSize: 11 } },
-          '⚠️ 读不到这一条的文本（宿主导出格式异常，已记日志）。任务本身可能已经跑完，可在诊断区看 read-key 返回。'))
+          '⚠️ 这一条有产出但读不出正文（宿主导出格式异常，已记日志）。'))
+      } else if (rk && !rk.busy) {
+        // 还没跑过这一条：正常状态，不用报警
+        body.push(h('div', { style: { ...F, marginTop: 8, fontSize: 11, opacity: .55 } },
+          '（「' + (rk.key || '') + '」还没有产出 —— 先点这一条的「跑这条分析」生成再看）'))
       }
 
       // ── 折叠诊断区 ──────────────────────────────────────────────────
@@ -435,7 +463,7 @@ window.__ModuleLoader__.load({
         h(Btn, { label: pbBusy ? '探测中…' : '后台探针', onClick: doProbe, busy: pbBusy }),
         h(Btn, {
           label: busy ? '读取中…' : '重新读取',
-          onClick: () => { reloadCfg(); reloadPrev(); reloadSt(); taskList.run() },
+          onClick: () => { reloadCfg(); reloadPrev(); reloadSt(); reloadTasks(); reloadSettle() },
           busy,
         }),
         h(Btn, { label: rnBusy ? '补跑中…' : '按当前位置补跑一次', onClick: doRun, busy: rnBusy })))
@@ -510,6 +538,7 @@ window.__ModuleLoader__.load({
 
       // 宿主接口 / 日志路径
       diag.push(h('div', { style: { marginTop: 10 } },
+        h(Field, { k: '对局', v: gameId || '(无 gameId)' }),
         h(Field, { k: '插件版本', v: info ? (info.pluginVersion + ' · apiVersion ' + info.apiVersion + ' · 接口 ' + info.presentCount) : '—' }),
         h(Field, { k: '日志文件', v: (info && info.logFile) || '%TEMP%\\dsh-ruby-runtime\\runtime.jsonl' }),
         info && info.missing && info.missing.length
@@ -522,6 +551,14 @@ window.__ModuleLoader__.load({
             : (taskList.busy ? '读取中…' : JSON.stringify(taskList.data || null).slice(0, 300)),
           color: taskList.error ? C.fail : undefined,
         }),
+        h(Field, { k: '宿主 turn', v: turn === null ? '—' : turn }),
+        h(Field, { k: '真实轮次', v: effTurn === null ? '—' : effTurn, color: turnDelta > 0 ? C.warn : undefined }),
+        turnDelta > 0
+          ? h(Field, { k: '轮次差', v: '宿主 turn 比真实多 ' + turnDelta + '（重生成推高，面板按真实轮次）', color: C.warn })
+          : null,
+        turnDelta > 0
+          ? h(Field, { k: '按 raw 位置', v: (rawPos || '—') + '/' + cyc + (rawHits.length ? ('  会误命中 ' + rawHits.join('、')) : '  （空转）'), color: C.warn })
+          : null,
         rk ? h(Field, {
           k: 'read-key',
           v: JSON.stringify({ key: rk.key, len: (rk.content || '').length, head: String(rk.content || '').slice(0, 80) }),
@@ -532,6 +569,34 @@ window.__ModuleLoader__.load({
         (c && (c.warnings || []).length)
           ? h(Field, { k: '警告', v: c.warnings.join(' | '), color: C.warn })
           : null))
+
+      // 最近结算记录（新→旧）：直接看"到底收到结算没有、raw/seq 各是多少"
+      diag.push(h(Section, {
+        title: '最近结算记录',
+        right: h(Btn, {
+          label: settleLog.busy ? '读取中…' : '刷新',
+          onClick: () => reloadSettle(),
+          busy: settleLog.busy,
+        }),
+      },
+        h(Field, {
+          k: 'diag-settle',
+          v: settleLog.error
+            ? ('❌ ' + settleLog.error)
+            : (settleLog.busy ? '读取中…' : JSON.stringify(settleLog.data || null).slice(0, 240)),
+        }),
+        (settleLog.data && settleLog.data.items && settleLog.data.items.length)
+          ? h('div', null, ...settleLog.data.items.slice().reverse().map((it, i) => h('div', {
+            key: i,
+            style: {
+              ...F, fontSize: 9.5, ...MONO, opacity: .9, whiteSpace: 'pre-wrap', padding: '1px 0',
+              borderTop: i ? '1px solid ' + C.soft : 'none',
+            },
+          }, fmtLogItem(it))))
+          : h('div', { style: { ...F, fontSize: 10, opacity: .55 } },
+            settleLog.busy
+              ? '读取中…'
+              : ((settleLog.error || (settleLog.data && settleLog.data.error)) || '暂无记录'))))
 
       if (c && c.ok) {
         // 验收状态
@@ -591,12 +656,12 @@ window.__ModuleLoader__.load({
 
         // 排期预览
         if (rows.length) {
-          const from = turn === null ? 1 : Math.max(1, turn - 3)
+          const from = effTurn === null ? 1 : Math.max(1, effTurn - 3)
           const slice = rows.filter((r) => r.turn >= from && r.turn <= from + 20)
           diag.push(h(Section, { title: '排期预览（位置 = ((轮-1) % ' + cyc + ') + 1）' },
             h('div', { style: { display: 'flex', flexDirection: 'column', gap: 2 } },
               ...slice.map((r) => {
-                const cur = r.turn === turn
+                const cur = r.turn === effTurn
                 const hit = r.hits && r.hits.length
                 return h('div', {
                   key: r.turn,

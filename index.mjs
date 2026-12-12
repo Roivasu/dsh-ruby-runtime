@@ -17,7 +17,7 @@
  * ⛔ 不读提示词正文、不读 referencePool 内容（用户要求不剧透）
  * ========================================================================== */
 
-import { appendFileSync, mkdirSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import path from 'node:path'
@@ -26,7 +26,7 @@ import { createRunner } from './l4-run.mjs'
 import { positionFor } from './schedule.js'
 
 export const name = 'dsh-ruby-runtime'
-export const PLUGIN_VERSION = '0.2.4'
+export const PLUGIN_VERSION = '0.2.5'
 export const inject = ['tavern']
 
 const PREFIX = name + '/'
@@ -162,7 +162,13 @@ export function apply(ctx) {
   ctx.tavern.handle(PREFIX + 'list-tasks', async (payload) => {
     const gameId = String(payload?.gameId ?? '')
     if (!gameId) return { tasks: [], error: '缺少 gameId' }
-    try { return await l4Runner.listTasks({ gameId }) } catch (e) { return { tasks: [], error: String(e?.message || e) } }
+    try {
+      const r = await l4Runner.listTasks({ gameId })
+      // l4-run 若返回 undefined，callHost 会把它变成 null，面板就看不到任何信息
+      return r === undefined ? { tasks: [], error: 'listTasks 返回 undefined' } : r
+    } catch (e) {
+      return { tasks: [], error: String(e?.message || e) }
+    }
   })
 
   // ── A 方案：卡内「分析」按钮的功能替代（DSH 无斜杠命令，改走 handle）──
@@ -260,14 +266,93 @@ export function apply(ctx) {
   }
 
   // ── state：面板用来标"看的是第几轮" ────────────────────────────────
+  // ⭐ v0.2.5：面板与调度必须同源 —— 调度用 seq（实际回复条数），面板原来只看 raw turn，
+  //   重生成导致 raw 虚高时会显示"本轮该触发"但实际不跑。这里把 seq 一次算好交给面板。
+  //   算法与 l4-run.effectiveTurn 完全一致（getHistory 里 raw 的下标 +1，找不到用总条数）。
+  const seqCache = new Map() // gameId -> { raw, seq, at }
+  async function seqTurnFor(gameId, rawTurn) {
+    const raw = Number(rawTurn || 0)
+    if (!raw) return 0
+    const hit = seqCache.get(gameId)
+    if (hit && hit.raw === raw && Date.now() - hit.at < 10000) return hit.seq
+    let seq = 0
+    try {
+      if (typeof ctx.tavern.getHistory === 'function') {
+        const rows = await ctx.tavern.getHistory({ gameId, from: 1, to: 99999 })
+        if (Array.isArray(rows) && rows.length) {
+          const idx = rows.findIndex((r) => Number(r?.turn) === raw)
+          seq = idx >= 0 ? idx + 1 : rows.length
+        }
+      }
+    } catch (e) {
+      log('seq-history-failed', { gameId, err: String(e?.message || e).slice(0, 200) })
+    }
+    if (!seq) seq = raw // 拿不到历史就退回 raw
+    seqCache.set(gameId, { raw, seq, at: Date.now() })
+    return seq
+  }
+
   ctx.tavern.handle(PREFIX + 'state', async (payload) => {
     const gameId = String(payload?.gameId ?? '')
     if (!gameId) throw new Error('缺少 gameId')
     try {
       const st = await ctx.tavern.getTurnState({ gameId })
-      return { ok: true, gameId, turn: st?.turn ?? null, textVersion: st?.textVersion ?? null }
+      const turn = st?.turn ?? null
+      const seqTurn = turn ? await seqTurnFor(gameId, turn) : null
+      const out = {
+        ok: true, gameId, turn, seqTurn,
+        turnDelta: (turn && seqTurn) ? turn - seqTurn : 0,
+        textVersion: st?.textVersion ?? null,
+        cycleLength: 0, positionBySeq: null, positionByRaw: null,
+        hitsAtSeq: [], hitsAtRaw: [], nextBySeq: null,
+      }
+      // 周期口径也在这里算，面板不再自己推
+      try {
+        const cfg = loadCardConfig(await ctx.tavern.getCard({ gameId }))
+        if (cfg && cfg.ok && cfg.cycleLength) {
+          const len = cfg.cycleLength
+          const m = hitMap(cfg)
+          out.cycleLength = len
+          if (seqTurn) {
+            out.positionBySeq = positionFor(seqTurn, len)
+            out.hitsAtSeq = m.get(out.positionBySeq) || []
+            for (let d = 1; d <= len; d++) {
+              const p = positionFor(seqTurn + d, len)
+              const h = m.get(p) || []
+              if (h.length) { out.nextBySeq = { turn: seqTurn + d, position: p, hits: h }; break }
+            }
+          }
+          if (turn) {
+            out.positionByRaw = positionFor(turn, len)
+            out.hitsAtRaw = m.get(out.positionByRaw) || []
+          }
+        }
+      } catch (e) {
+        log('state-config-failed', { gameId, err: String(e?.message || e).slice(0, 200) })
+      }
+      return out
     } catch (e) {
       return { ok: false, gameId, error: String(e?.message || e).slice(0, 200) }
+    }
+  })
+
+  // ── diag-settle：诊断区要看"最近一次结算到底收到没、raw/seq 是多少" ──
+  ctx.tavern.handle(PREFIX + 'diag-settle', async (payload) => {
+    const n = Math.max(1, Math.min(50, Number(payload?.n) || 8))
+    try {
+      const txt = readFileSync(LOG_FILE, 'utf8')
+      const lines = txt.split('\n').filter(Boolean).slice(-600)
+      const keep = /^(l4-settle|l4-done|l4-manual|l4-run-task|l4-no-config|l4-no-turn|l4-error|turn-seq-corrected)$/
+      const items = []
+      for (const line of lines) {
+        try {
+          const o = JSON.parse(line)
+          if (keep.test(String(o.event))) items.push(o)
+        } catch { /* 坏行跳过 */ }
+      }
+      return { ok: true, file: LOG_FILE, items: items.slice(-n) }
+    } catch (e) {
+      return { ok: false, file: LOG_FILE, error: String(e?.message || e).slice(0, 200), items: [] }
     }
   })
 
@@ -310,7 +395,7 @@ export function apply(ctx) {
     return { ok: true, cycleLength: cfg.cycleLength, rows }
   })
 
-  log('handlers-registered', { handlers: ['ping', 'state', 'config', 'preview', 'runonce', 'run-task', 'read-key', 'list-tasks'] })
+  log('handlers-registered', { handlers: ['ping', 'state', 'config', 'preview', 'runonce', 'run-task', 'read-key', 'list-tasks', 'diag-settle'] })
 
   // ── ⭐ 实时通道探针 + 状态发布（GPT Q1 裁决：用原生推送，不要轮询）──────
   // 1) 探测 onTurnSettled / publishState 的**真实签名**（只记录键名，不记录剧情内容）
